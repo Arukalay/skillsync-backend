@@ -1,5 +1,6 @@
 """FastAPI entrypoint for SkillSync AI (Backend Part 2)."""
-
+from __future__ import annotations
+from app.services.ai_engine import AIEngineError
 import hashlib
 import json
 import logging
@@ -62,6 +63,15 @@ async def pdf_exception_handler(request: Request, exc: SkillSyncPDFError) -> JSO
             "error_code": exc.error_code,
         },
     )
+@app.exception_handler(AIEngineError)
+async def ai_exception_handler(request: Request, exc: AIEngineError) -> JSONResponse:
+    logger.error("AI Engine failed: %s", exc)
+    return JSONResponse(status_code=502, content={"detail": "AI-сервис временно недоступен", "error_code": "AI_ENGINE_ERROR"})
+
+
+@app.exception_handler(ValueError)
+async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": str(exc), "error_code": "BAD_INPUT"})
 
 
 def _compute_cache_key(file_bytes: bytes, target_role: str, region_mode: str) -> str:

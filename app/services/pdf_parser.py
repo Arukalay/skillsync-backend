@@ -1,5 +1,5 @@
 """In-memory PDF parsing and validation service using PyMuPDF (fitz)."""
-
+from __future__ import annotations
 import re
 import fitz  # PyMuPDF
 

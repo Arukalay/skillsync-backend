@@ -1,10 +1,23 @@
-"""Asynchronous database repository for Market Pulse (Feature 3) with JSON fallback."""
+"""Asynchronous database repository for Market Pulse (Feature 3) with JSON fallback.
 
+Роли НЕ зашиты в код. Список ролей берётся из SQL (DISTINCT role) и дополняется ключами
+fallback_market.json. Неизвестная роль больше не превращается молча в 'backend':
+вместо этого поднимается RoleNotFoundError (подкласс ValueError -> HTTP 422 в main.py).
+
+Ожидаемая схема SQL (по TODO из исходного файла; data-инженер подтверждает имена колонок):
+  vacancies(id, role, region_mode, salary_kzt, title, company, city, salary_range_kzt, url, published_at)
+  vacancy_skills_agg(role, region_mode, skill_name, demand_percentage)   # demand_percentage: 0..100
+"""
+from __future__ import annotations
+
+import difflib
 import json
 import logging
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import settings
@@ -22,41 +35,73 @@ async_session_factory = async_sessionmaker(
     expire_on_commit=False,
 )
 
+PULSE_TOP_SKILLS = 6       # сколько навыков показываем в «Пульсе рынка»
+AI_TOP_SKILLS = 20         # сколько навыков отдаём ИИ для сравнения с силлабусом
 
-def _normalize_role(target_role: str) -> str:
-    """Нормализует пользовательский ввод роли к ключу справочника."""
-    cleaned = target_role.strip().lower().replace("-", "_").replace(" ", "_")
-    aliases = {
-        "backend": "backend",
-        "backend_developer": "backend",
-        "python": "backend",
-        "frontend": "frontend",
-        "frontend_developer": "frontend",
-        "react": "frontend",
-        "data_analyst": "data_analyst",
-        "data": "data_analyst",
-        "analyst": "data_analyst",
-    }
-    return aliases.get(cleaned, "backend")
+
+class RoleNotFoundError(ValueError):
+    """Роли нет ни в SQL-БД, ни в fallback-снимке."""
+
+
+# Синонимы применяются только если целевая роль реально существует в данных.
+_ALIASES = {
+    "backend_developer": "backend",
+    "python": "backend",
+    "frontend_developer": "frontend",
+    "react": "frontend",
+    "data": "data_analyst",
+    "analyst": "data_analyst",
+}
+
+
+def _slug(value: str) -> str:
+    return value.strip().lower().replace("-", "_").replace(" ", "_")
 
 
 def _normalize_region(region_mode: str) -> str:
     """Нормализует режим региона к 'local' или 'remote'."""
-    cleaned = region_mode.strip().lower()
-    return "remote" if cleaned == "remote" else "local"
+    return "remote" if region_mode.strip().lower() == "remote" else "local"
 
 
-def _load_fallback_market_pulse(target_role: str, region_mode: str) -> MarketPulse:
-    """Загружает актуальный срез рынка из локального fallback_market.json."""
-    role_key = _normalize_role(target_role)
-    region_key = _normalize_region(region_mode)
-
+@lru_cache(maxsize=1)
+def _read_fallback() -> dict[str, Any]:
     with open(FALLBACK_JSON_PATH, "r", encoding="utf-8") as f:
-        raw_data: dict[str, Any] = json.load(f)
+        return json.load(f)
 
-    role_block = raw_data.get(role_key) or raw_data["backend"]
-    market_slice = role_block.get(region_key) or role_block["local"]
 
+async def list_roles() -> list[str]:
+    """Все доступные роли: SQL (DISTINCT role) + fallback_market.json."""
+    roles = set(_read_fallback().keys())
+    try:
+        async with async_session_factory() as session:
+            rows = await session.execute(text("SELECT DISTINCT role FROM vacancy_skills_agg"))
+            roles |= {r[0] for r in rows.all() if r[0]}
+    except Exception as exc:  # БД не подключена / таблицы нет — работаем по fallback
+        logger.info("Список ролей из SQL недоступен (%s), используется fallback", exc)
+    return sorted(roles)
+
+
+async def resolve_role(target_role: str) -> str:
+    """Приводит ввод пользователя к существующей роли: точное совпадение -> синоним -> похожее написание."""
+    roles = await list_roles()
+    slug = _slug(target_role)
+    if slug in roles:
+        return slug
+    alias = _ALIASES.get(slug)
+    if alias in roles:
+        return alias
+    close = difflib.get_close_matches(slug, roles, n=1, cutoff=0.75)
+    if close:
+        return close[0]
+    raise RoleNotFoundError(f"Роль '{target_role}' не найдена. Доступные роли: {', '.join(roles)}")
+
+
+def _load_fallback_market_pulse(role_key: str, region_key: str) -> MarketPulse:
+    """Срез рынка из fallback_market.json (если такой роли там нет — честная ошибка, а не чужие данные)."""
+    role_block = _read_fallback().get(role_key)
+    if role_block is None:
+        raise RoleNotFoundError(f"Для роли '{role_key}' нет данных ни в SQL, ни в fallback_market.json")
+    market_slice = role_block.get(region_key) or next(iter(role_block.values()))
     return MarketPulse(
         target_role=role_key,
         region_mode=region_key,  # type: ignore[arg-type]
@@ -68,67 +113,105 @@ def _load_fallback_market_pulse(target_role: str, region_mode: str) -> MarketPul
     )
 
 
+async def _sql_top_skills(session: AsyncSession, role: str, region: str, limit: int) -> list[SkillDemand]:
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT skill_name, demand_percentage
+                FROM vacancy_skills_agg
+                WHERE role = :role AND region_mode = :region_mode
+                ORDER BY demand_percentage DESC
+                LIMIT :limit
+                """
+            ),
+            {"role": role, "region_mode": region, "limit": limit},
+        )
+    ).mappings().all()
+    return [
+        SkillDemand(skill=str(r["skill_name"]), demand_percentage=min(100.0, max(0.0, float(r["demand_percentage"]))))
+        for r in rows
+    ]
+
+
 async def fetch_market_pulse(target_role: str, region_mode: str) -> MarketPulse:
-    """Получает статистику рынка труда по роли и региону из SQL-БД с откатом на JSON.
-
-    Args:
-        target_role: Целевая роль ('backend', 'frontend', 'data_analyst').
-        region_mode: Режим региона ('local' для РК или 'remote' для удалёнки).
-
-    Returns:
-        MarketPulse: Валидированная структура для Фичи 3 («Пульс рынка»).
-    """
-    role_key = _normalize_role(target_role)
+    """Фича 3: статистика рынка по роли и региону из SQL с откатом на JSON."""
+    role_key = await resolve_role(target_role)  # RoleNotFoundError не глотаем
     region_key = _normalize_region(region_mode)
+    params = {"role": role_key, "region_mode": region_key}
 
     try:
         async with async_session_factory() as session:
-            # =========================================================================
-            # TODO [DATA ENGINEER / SQL LAYER]:
-            # Подключите реальные SQL-запросы к таблицам `vacancies` и `vacancy_skills`.
-            # Пример ожидаемой логики:
-            #
-            # 1. Подсчёт количества вакансий и средней зарплаты в KZT:
-            #    stmt_stats = text("""
-            #        SELECT
-            #            COUNT(id) AS total_vacancies,
-            #            COALESCE(ROUND(AVG(salary_kzt)), 0) AS average_salary_kzt
-            #        FROM vacancies
-            #        WHERE role = :role AND region_mode = :region_mode
-            #    """)
-            #    stats_row = (await session.execute(stmt_stats, {"role": role_key, "region_mode": region_key})).one()
-            #    if stats_row.total_vacancies == 0:
-            #        raise ValueError("No vacancies found in SQL database for given filters")
-            #
-            # 2. Топ-6 навыков с процентом встречаемости:
-            #    stmt_skills = text("""
-            #        SELECT skill_name, demand_percentage
-            #        FROM vacancy_skills_agg
-            #        WHERE role = :role AND region_mode = :region_mode
-            #        ORDER BY demand_percentage DESC
-            #        LIMIT 6
-            #    """)
-            #
-            # 3. Топ-3 живые вакансии со ссылками на hh.kz:
-            #    stmt_vacancies = text("""
-            #        SELECT title, company, city, salary_range_kzt, url
-            #        FROM vacancies
-            #        WHERE role = :role AND region_mode = :region_mode
-            #        ORDER BY published_at DESC
-            #        LIMIT 3
-            #    """)
-            # =========================================================================
-            _ = session
-            raise NotImplementedError(
-                "SQL-таблицы вакансий ещё не подключены — выполняется штатный откат на fallback_market.json."
-            )
+            stats = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT COUNT(id) AS total_vacancies,
+                               COALESCE(ROUND(AVG(salary_kzt)), 0) AS average_salary_kzt
+                        FROM vacancies
+                        WHERE role = :role AND region_mode = :region_mode
+                        """
+                    ),
+                    params,
+                )
+            ).mappings().one()
+            if not stats["total_vacancies"]:
+                raise ValueError("No vacancies found in SQL database for given filters")
 
+            skills = await _sql_top_skills(session, role_key, region_key, PULSE_TOP_SKILLS)
+            if not skills:
+                raise ValueError("No skills found in SQL database for given filters")
+
+            vac_rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT title, company, city, salary_range_kzt, url
+                        FROM vacancies
+                        WHERE role = :role AND region_mode = :region_mode
+                        ORDER BY published_at DESC
+                        LIMIT 3
+                        """
+                    ),
+                    params,
+                )
+            ).mappings().all()
+
+        return MarketPulse(
+            target_role=role_key,
+            region_mode=region_key,  # type: ignore[arg-type]
+            total_vacancies=int(stats["total_vacancies"]),
+            average_salary_kzt=int(stats["average_salary_kzt"] or 0),
+            top_skills=skills,
+            live_vacancies=[
+                LiveVacancy(
+                    title=str(r["title"] or ""),
+                    company=str(r["company"] or ""),
+                    city=str(r["city"] or ""),
+                    salary_range_kzt=str(r["salary_range_kzt"] or ""),
+                    url=str(r["url"] or ""),
+                )
+                for r in vac_rows
+            ],
+            data_source="sql_database",
+        )
     except Exception as exc:
         logger.warning(
-            "SQL-запрос для MarketPulse (role=%s, region=%s) недоступен (%s). "
-            "Используется резервный снимок fallback_market.json.",
-            role_key,
-            region_key,
-            exc,
+            "SQL для MarketPulse (role=%s, region=%s) недоступен (%s). Используется fallback_market.json.",
+            role_key, region_key, exc,
         )
-        return _load_fallback_market_pulse(target_role=role_key, region_mode=region_key)
+        return _load_fallback_market_pulse(role_key, region_key)
+
+
+async def fetch_ai_skills(target_role: str, region_mode: str, limit: int = AI_TOP_SKILLS) -> list[SkillDemand]:
+    """Топ-N навыков роли для сравнения с силлабусом (ИИ нужно больше, чем показывается в «Пульсе»)."""
+    role_key = await resolve_role(target_role)
+    region_key = _normalize_region(region_mode)
+    try:
+        async with async_session_factory() as session:
+            skills = await _sql_top_skills(session, role_key, region_key, limit)
+        if skills:
+            return skills
+    except Exception as exc:
+        logger.warning("SQL-навыки для ИИ недоступны (%s), берём из fallback", exc)
+    return _load_fallback_market_pulse(role_key, region_key).top_skills
